@@ -128,7 +128,7 @@ jobs:
                   reader = rd
                   vd = proj.createVirtualDisplay(
                       "cap", sw, sh, resources.displayMetrics.densityDpi,
-                      DisplayManager.VIRTUAL_DISPLAY_FLAGS_AUTO_MIRROR, rd.surface, null, handler
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, rd.surface, null, handler
                   )
                   rd.setOnImageAvailableListener({ r -> process(r) }, handler)
                   return START_NOT_STICKY

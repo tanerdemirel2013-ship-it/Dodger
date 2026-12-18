@@ -1,0 +1,523 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Generate project
+        run: |
+          mkdir -p dodge && cd dodge
+          mkdir -p $(dirname app/build.gradle.kts)
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.dodge.bot"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.dodge.bot"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF_FILE
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <application android:label="@string/app_name" android:theme="@android:style/Theme.Material.Light">
+                  <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="landscape">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".CaptureService" android:exported="false"
+                      android:foregroundServiceType="mediaProjection"/>
+                  <service android:name=".DodgeService" android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService"/>
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/accessibility"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p $(dirname app/src/main/java/com/dodge/bot/CaptureService.kt)
+          cat > app/src/main/java/com/dodge/bot/CaptureService.kt <<'EOF_FILE'
+          package com.dodge.bot
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.PixelFormat
+          import android.graphics.Rect
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.HandlerThread
+          import android.os.IBinder
+          import android.util.DisplayMetrics
+          import android.view.WindowManager
+
+          class CaptureService : Service() {
+              private var projection: MediaProjection? = null
+              private var reader: ImageReader? = null
+              private var vd: VirtualDisplay? = null
+              private val thread = HandlerThread("cap").apply { start() }
+              private val handler = Handler(thread.looper)
+              private val tracker = Tracker()
+              private var lastNs = 0L
+              private var lastDir = floatArrayOf(0f, 0f)
+              private var realW = 1
+              private var realH = 1
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+                  if (i == null || i.action == "stop") { stopSelf(); return START_NOT_STICKY }
+                  startFg()
+                  val code = i.getIntExtra("code", 0)
+                  @Suppress("DEPRECATION")
+                  val data = i.getParcelableExtra<Intent>("data") ?: run { stopSelf(); return START_NOT_STICKY }
+
+                  val mpm = getSystemService(MediaProjectionManager::class.java)
+                  val proj = mpm.getMediaProjection(code, data)
+                  projection = proj
+                  proj.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() { stopSelf() }
+                  }, handler)
+
+                  val wm = getSystemService(WindowManager::class.java)
+                  val b: Rect = if (Build.VERSION.SDK_INT >= 30) wm.maximumWindowMetrics.bounds else {
+                      val m = DisplayMetrics()
+                      @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(m)
+                      Rect(0, 0, m.widthPixels, m.heightPixels)
+                  }
+                  realW = maxOf(b.width(), b.height())
+                  realH = minOf(b.width(), b.height())
+                  val sw = realW / 4
+                  val sh = realH / 4
+                  val rd = ImageReader.newInstance(sw, sh, PixelFormat.RGBA_8888, 2)
+                  reader = rd
+                  vd = proj.createVirtualDisplay(
+                      "cap", sw, sh, resources.displayMetrics.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAGS_AUTO_MIRROR, rd.surface, null, handler
+                  )
+                  rd.setOnImageAvailableListener({ r -> process(r) }, handler)
+                  return START_NOT_STICKY
+              }
+
+              private fun startFg() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("dodge", "Dodge", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "dodge")
+                      .setContentTitle("Dodge calisiyor")
+                      .setSmallIcon(android.R.drawable.ic_menu_compass).build()
+                  if (Build.VERSION.SDK_INT >= 29)
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  else startForeground(1, n)
+              }
+
+              private fun process(r: ImageReader) {
+                  val img = r.acquireLatestImage() ?: return
+                  try {
+                      val now = System.nanoTime()
+                      if (now - lastNs < 35_000_000L) return
+                      val dt = if (lastNs == 0L) 0.04f else (now - lastNs) / 1e9f
+                      lastNs = now
+
+                      val w = img.width
+                      val h = img.height
+                      val pl = img.planes[0]
+                      val buf = pl.buffer
+                      val rs = pl.rowStride
+                      val ps = pl.pixelStride
+                      val px = IntArray(w * h)
+                      for (y in 0 until h) {
+                          for (x in 0 until w) {
+                              val o = y * rs + x * ps
+                              val rr = buf.get(o).toInt() and 255
+                              val gg = buf.get(o + 1).toInt() and 255
+                              val bb = buf.get(o + 2).toInt() and 255
+                              px[y * w + x] = (255 shl 24) or (rr shl 16) or (gg shl 8) or bb
+                          }
+                      }
+
+                      val p = getSharedPreferences("cfg", MODE_PRIVATE)
+                      val hue = p.getInt("hue", 0).toFloat()
+                      val tol = p.getInt("tol", 20).toFloat()
+                      val sat = p.getInt("sat", 50) / 100f
+                      val speedPx = p.getInt("speed", 30) / 100f * w
+                      val radPx = p.getInt("danger", 6) / 100f * w
+
+                      val blobs = Detector.find(px, w, h, hue, tol, sat)
+                      val tracks = tracker.update(blobs, dt, w * 0.12f)
+                      val dir = Planner.plan(w / 2f, h / 2f, tracks, w, speedPx, radPx, lastDir)
+                      lastDir = dir ?: floatArrayOf(0f, 0f)
+
+                      if (dir != null) {
+                          val jx = p.getInt("joyX", 15) / 100f * realW
+                          val jy = p.getInt("joyY", 70) / 100f * realH
+                          val jr = p.getInt("joyR", 8) / 100f * realW
+                          DodgeService.instance?.swipe(jx, jy, jx + dir[0] * jr, jy + dir[1] * jr, 120)
+                      }
+                  } finally {
+                      img.close()
+                  }
+              }
+
+              override fun onDestroy() {
+                  vd?.release()
+                  reader?.close()
+                  projection?.stop()
+                  thread.quitSafely()
+                  super.onDestroy()
+              }
+          }
+          EOF_FILE
+          mkdir -p $(dirname app/src/main/java/com/dodge/bot/Detector.kt)
+          cat > app/src/main/java/com/dodge/bot/Detector.kt <<'EOF_FILE'
+          package com.dodge.bot
+
+          import android.graphics.Color
+
+          class Blob(val x: Float, val y: Float, val area: Int)
+
+          object Detector {
+              private val hsv = FloatArray(3)
+
+              fun find(px: IntArray, w: Int, h: Int, hue: Float, tol: Float, minSat: Float): List<Blob> {
+                  val mask = BooleanArray(w * h)
+                  for (y in (h * 0.12f).toInt() until h) {
+                      for (x in 0 until w) {
+                          // alt kose butonlari / joystick bolgesini atla
+                          if (y > h * 0.55f && (x < w * 0.30f || x > w * 0.70f)) continue
+                          Color.colorToHSV(px[y * w + x], hsv)
+                          if (hsv[1] < minSat || hsv[2] < 0.5f) continue
+                          var d = Math.abs(hsv[0] - hue)
+                          if (d > 180f) d = 360f - d
+                          if (d <= tol) mask[y * w + x] = true
+                      }
+                  }
+                  val out = ArrayList<Blob>()
+                  val stack = IntArray(w * h)
+                  for (i in mask.indices) {
+                      if (!mask[i]) continue
+                      var sp = 0
+                      stack[sp++] = i
+                      mask[i] = false
+                      var n = 0
+                      var sx = 0L
+                      var sy = 0L
+                      while (sp > 0) {
+                          val c = stack[--sp]
+                          val cx = c % w
+                          val cy = c / w
+                          n++; sx += cx; sy += cy
+                          if (cx > 0 && mask[c - 1]) { mask[c - 1] = false; stack[sp++] = c - 1 }
+                          if (cx < w - 1 && mask[c + 1]) { mask[c + 1] = false; stack[sp++] = c + 1 }
+                          if (cy > 0 && mask[c - w]) { mask[c - w] = false; stack[sp++] = c - w }
+                          if (cy < h - 1 && mask[c + w]) { mask[c + w] = false; stack[sp++] = c + w }
+                      }
+                      if (n in 4..600) out.add(Blob(sx.toFloat() / n, sy.toFloat() / n, n))
+                  }
+                  return out
+              }
+          }
+          EOF_FILE
+          mkdir -p $(dirname app/src/main/java/com/dodge/bot/DodgeService.kt)
+          cat > app/src/main/java/com/dodge/bot/DodgeService.kt <<'EOF_FILE'
+          package com.dodge.bot
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.graphics.Path
+          import android.view.accessibility.AccessibilityEvent
+
+          class DodgeService : AccessibilityService() {
+              companion object {
+                  @Volatile var instance: DodgeService? = null
+              }
+
+              @Volatile private var busy = false
+
+              override fun onServiceConnected() { instance = this }
+              override fun onUnbind(intent: Intent?): Boolean { instance = null; return super.onUnbind(intent) }
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+
+              fun swipe(x0: Float, y0: Float, x1: Float, y1: Float, dur: Long) {
+                  if (busy) return
+                  busy = true
+                  val p = Path().apply { moveTo(x0, y0); lineTo(x1, y1) }
+                  val g = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p, 0, dur)).build()
+                  val ok = dispatchGesture(g, object : GestureResultCallback() {
+                      override fun onCompleted(d: GestureDescription?) { busy = false }
+                      override fun onCancelled(d: GestureDescription?) { busy = false }
+                  }, null)
+                  if (!ok) busy = false
+              }
+          }
+          EOF_FILE
+          mkdir -p $(dirname app/src/main/java/com/dodge/bot/MainActivity.kt)
+          cat > app/src/main/java/com/dodge/bot/MainActivity.kt <<'EOF_FILE'
+          package com.dodge.bot
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              private lateinit var prefs: SharedPreferences
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+                  if (Build.VERSION.SDK_INT >= 33)
+                      requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(40, 30, 40, 30)
+                  }
+                  val sv = ScrollView(this)
+                  sv.addView(root)
+                  setContentView(sv)
+
+                  fun btn(t: String, f: () -> Unit) {
+                      val bt = Button(this)
+                      bt.text = t
+                      bt.setOnClickListener { f() }
+                      root.addView(bt)
+                  }
+
+                  fun slider(label: String, key: String, def: Int, max: Int) {
+                      val tv = TextView(this)
+                      val sb = SeekBar(this)
+                      sb.max = max
+                      val v = prefs.getInt(key, def)
+                      sb.progress = v
+                      tv.text = "$label: $v"
+                      sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
+                              tv.text = "$label: $p"
+                              prefs.edit().putInt(key, p).apply()
+                          }
+                          override fun onStartTrackingTouch(s: SeekBar?) {}
+                          override fun onStopTrackingTouch(s: SeekBar?) {}
+                      })
+                      root.addView(tv)
+                      root.addView(sb)
+                  }
+
+                  btn("1) Erisilebilirlik ayarlarini ac (Dodge'u ac)") {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  }
+                  btn("2) BASLAT (ekran yakalama)") {
+                      val mpm = getSystemService(MediaProjectionManager::class.java)
+                      startActivityForResult(mpm.createScreenCaptureIntent(), 7)
+                  }
+                  btn("DURDUR") {
+                      startService(Intent(this, CaptureService::class.java).setAction("stop"))
+                  }
+
+                  root.addView(TextView(this).apply {
+                      text = "Renk: kirmizi 0, turuncu 30, sari 55, yesil 120, cyan 180, mavi 220, mor 280, pembe 320"
+                  })
+                  slider("Mermi rengi (hue)", "hue", 0, 360)
+                  slider("Renk toleransi", "tol", 20, 90)
+                  slider("Min doygunluk %", "sat", 50, 100)
+                  slider("Joystick X %", "joyX", 15, 50)
+                  slider("Joystick Y %", "joyY", 70, 100)
+                  slider("Joystick yaricap %", "joyR", 8, 30)
+                  slider("Karakter hizi (ekran genisligi %/sn)", "speed", 30, 100)
+                  slider("Tehlike yaricapi %", "danger", 6, 30)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(rc: Int, res: Int, data: Intent?) {
+                  super.onActivityResult(rc, res, data)
+                  if (rc == 7 && res == RESULT_OK && data != null) {
+                      val i = Intent(this, CaptureService::class.java)
+                          .putExtra("code", res).putExtra("data", data)
+                      startForegroundService(i)
+                      Toast.makeText(this, "Basladi! Oyuna gec.", Toast.LENGTH_LONG).show()
+                  }
+              }
+          }
+          EOF_FILE
+          mkdir -p $(dirname app/src/main/java/com/dodge/bot/Planner.kt)
+          cat > app/src/main/java/com/dodge/bot/Planner.kt <<'EOF_FILE'
+          package com.dodge.bot
+
+          import kotlin.math.PI
+          import kotlin.math.cos
+          import kotlin.math.hypot
+          import kotlin.math.sin
+
+          object Planner {
+              /**
+               * me: karakterin ekran konumu (kamera karakteri ortada tutar).
+               * Donus: kacis yonu (birim vektor) ya da null (tehlike yok / hareket gerekmiyor).
+               */
+              fun plan(
+                  meX: Float, meY: Float, tracks: List<Track>, w: Int,
+                  speed: Float, rad: Float, last: FloatArray
+              ): FloatArray? {
+                  val moving = tracks.filter { hypot(it.vx, it.vy) > 0.15f * w }
+                  if (moving.isEmpty()) return null
+
+                  fun cost(dx: Float, dy: Float): Float {
+                      var c = 0f
+                      var t = 0.05f
+                      while (t <= 0.8f) {
+                          val px = meX + dx * speed * t
+                          val py = meY + dy * speed * t
+                          for (b in moving) {
+                              // ekran hizi kamera hareketini icerir; dunya hizina cevir
+                              val bx = b.x + (b.vx + last[0] * speed) * t
+                              val by = b.y + (b.vy + last[1] * speed) * t
+                              val d = hypot(bx - px, by - py)
+                              if (d < rad) c += (1f - t) + (rad - d) / rad
+                          }
+                          t += 0.05f
+                      }
+                      return c
+                  }
+
+                  // "dur" secenegi: karakter kamerayla birlikte sabit, mermiler dunya hiziyla gelir
+                  val stay = cost(0f, 0f)
+                  if (stay <= 0f) return null
+                  var best: FloatArray? = null
+                  var bc = stay
+                  for (i in 0 until 16) {
+                      val a = i * PI / 8
+                      val dx = cos(a).toFloat()
+                      val dy = sin(a).toFloat()
+                      val c = cost(dx, dy)
+                      if (c < bc) { bc = c; best = floatArrayOf(dx, dy) }
+                  }
+                  return best
+              }
+          }
+          EOF_FILE
+          mkdir -p $(dirname app/src/main/java/com/dodge/bot/Tracker.kt)
+          cat > app/src/main/java/com/dodge/bot/Tracker.kt <<'EOF_FILE'
+          package com.dodge.bot
+
+          class Track(val x: Float, val y: Float, val vx: Float, val vy: Float)
+
+          class Tracker {
+              private var tracks: List<Track> = emptyList()
+
+              fun update(blobs: List<Blob>, dt: Float, maxMove: Float): List<Track> {
+                  val used = BooleanArray(tracks.size)
+                  val out = ArrayList<Track>()
+                  for (b in blobs) {
+                      var best = -1
+                      var bd = maxMove * maxMove
+                      for (i in tracks.indices) {
+                          if (used[i]) continue
+                          val dx = b.x - tracks[i].x
+                          val dy = b.y - tracks[i].y
+                          val d = dx * dx + dy * dy
+                          if (d < bd) { bd = d; best = i }
+                      }
+                      if (best >= 0) {
+                          used[best] = true
+                          val t = tracks[best]
+                          val nvx = (b.x - t.x) / dt
+                          val nvy = (b.y - t.y) / dt
+                          out.add(Track(b.x, b.y, 0.5f * t.vx + 0.5f * nvx, 0.5f * t.vy + 0.5f * nvy))
+                      } else {
+                          out.add(Track(b.x, b.y, 0f, 0f))
+                      }
+                  }
+                  tracks = out
+                  return out
+              }
+          }
+          EOF_FILE
+          mkdir -p $(dirname app/src/main/res/values/strings.xml)
+          cat > app/src/main/res/values/strings.xml <<'EOF_FILE'
+          <resources>
+              <string name="app_name">Dodge</string>
+              <string name="acc_desc">Joystick hareketini otomatik uygular</string>
+          </resources>
+          EOF_FILE
+          mkdir -p $(dirname app/src/main/res/xml/accessibility.xml)
+          cat > app/src/main/res/xml/accessibility.xml <<'EOF_FILE'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeAllMask"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:description="@string/acc_desc"
+              android:notificationTimeout="100"/>
+          EOF_FILE
+          mkdir -p $(dirname build.gradle.kts)
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2g
+          EOF_FILE
+          mkdir -p $(dirname settings.gradle.kts)
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Dodge"
+          include(":app")
+          EOF_FILE
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Build APK
+        working-directory: dodge
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dodge-apk
+          path: dodge/app/build/outputs/apk/debug/app-debug.apk
